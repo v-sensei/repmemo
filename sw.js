@@ -1,5 +1,5 @@
-// RepMemo service worker, version 2026-11-07.1
-const CACHE = 'repmemo-2026-11-07.1-f470de37';
+// RepMemo service worker, version 2026-11-15.1
+const CACHE = 'repmemo-2026-11-15.1-125c13bf';
 const ASSETS = ["./", "index.html", "manifest.webmanifest", "vendor/react.production.min.js", "vendor/react-dom.production.min.js", "vendor/htm.umd.js", "fonts/barlow-condensed-latin-700-normal.woff2", "fonts/barlow-condensed-latin-800-normal.woff2", "fonts/barlow-condensed-latin-800-italic.woff2", "icons/icon-192.png", "icons/icon-512.png", "icons/icon-maskable-512.png", "icons/apple-touch-icon.png"];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));

@@ -84,9 +84,89 @@ const DB = {
     catch { return d; }
   },
   async set(k, v) {
-    try { await window.storage.set(k, JSON.stringify(v)); } catch { try { window.dispatchEvent(new Event('rm-save-error')); } catch {} }
+    try { await window.storage.set(k, JSON.stringify(v)); try { Sync.touch(k); } catch (e) {} } catch { try { window.dispatchEvent(new Event('rm-save-error')); } catch {} }
   }
 };
+
+// ─── synchronisation automatique : copie de sécurité vers Supabase (sans les photos) ───
+const SB_URL = 'https://lsfhkwcgzxmsyqazduav.supabase.co';
+const SB_KEY = 'sb_publishable_fDTSi_v9J3WjIi-d1vc6CA_0ZWQxYfd';
+const LS = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : v; } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+};
+const Sync = {
+  st: { on: LS.get('rmsync:on', '1') === '1', last: LS.get('rmsync:last', null), bytes: +LS.get('rmsync:bytes', 0) || 0, n: +LS.get('rmsync:n', 0) || 0, err: null, busy: false, dirty: LS.get('rmsync:dirty', '0') === '1' },
+  subs: new Set(), timer: null, firstDirty: 0,
+  token() {
+    let t = LS.get('rmsync:token', null);
+    if (!t || t.length < 32) {
+      const a = new Uint8Array(24);
+      try { crypto.getRandomValues(a); } catch (e) { for (let i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256); }
+      t = Array.from(a, b => b.toString(16).padStart(2, '0')).join('');
+      LS.set('rmsync:token', t);
+    }
+    return t;
+  },
+  set(p) { Object.assign(this.st, p); this.subs.forEach(f => { try { f({ ...this.st }); } catch (e) {} }); },
+  collect() {
+    const data = {};
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.indexOf('rm:') === 0 && k.indexOf('rm:ph:') !== 0) data[k] = localStorage.getItem(k);
+    }
+    return { app: 'repmemo', v: 2, exportedAt: nowISO(), data };
+  },
+  touch(k) {
+    if (!this.st.on || !k || k.indexOf('rm:') !== 0 || k.indexOf('rm:ph:') === 0 || k === 'rm:lastExport') return;
+    this.st.dirty = true; LS.set('rmsync:dirty', '1');
+    if (!this.firstDirty) this.firstDirty = Date.now();
+    clearTimeout(this.timer);
+    const wait = Math.max(2000, Math.min(20000, 120000 - (Date.now() - this.firstDirty)));
+    this.timer = setTimeout(() => this.now(), wait);
+  },
+  boot() {
+    if (!this.st.on) return;
+    const old = !this.st.last || (Date.now() - new Date(this.st.last)) > 6 * 3600000;
+    if (this.st.dirty || old) { this.st.dirty = true; clearTimeout(this.timer); this.timer = setTimeout(() => this.now(), 5000); }
+  },
+  async rpc(fn, body) {
+    const r = await fetch(SB_URL + '/rest/v1/rpc/' + fn, { method: 'POST', headers: { apikey: SB_KEY, Authorization: 'Bearer ' + SB_KEY, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    if (!r.ok) { let m = ''; try { m = (await r.json()).message; } catch (e) {} throw new Error(m || ('HTTP ' + r.status)); }
+    return r.json();
+  },
+  async now(force) {
+    const s = this.st;
+    if ((!s.on && !force) || s.busy) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) { this.set({ err: 'hors ligne' }); return; }
+    const payload = this.collect();
+    let wn = 0; try { wn = JSON.parse(payload.data['rm:wo'] || '[]').length; } catch (e) {}
+    if (wn === 0 && s.n > 0 && !force) { this.set({ err: 'envoi suspendu : l\'historique est vide' }); return; }
+    clearTimeout(this.timer); this.set({ busy: true, err: null });
+    try {
+      const res = await this.rpc('repmemo_push', { p_token: this.token(), p_payload: payload });
+      const at = nowISO();
+      LS.set('rmsync:last', at); LS.set('rmsync:bytes', String((res && res.bytes) || 0)); LS.set('rmsync:n', String(wn)); LS.set('rmsync:dirty', '0');
+      this.firstDirty = 0;
+      this.set({ busy: false, last: at, bytes: (res && res.bytes) || 0, n: wn, err: null, dirty: false });
+    } catch (e) {
+      this.set({ busy: false, err: String((e && e.message) || e) });
+      clearTimeout(this.timer); this.timer = setTimeout(() => this.now(), 300000);
+    }
+  },
+  pull(token) { return this.rpc('repmemo_pull', { p_token: token }); },
+  setOn(on) { LS.set('rmsync:on', on ? '1' : '0'); this.set({ on }); if (on) { this.st.dirty = true; clearTimeout(this.timer); this.timer = setTimeout(() => this.now(), 1500); } else clearTimeout(this.timer); }
+};
+const useSync = () => {
+  const [v, setV] = useState({ ...Sync.st });
+  useEffect(() => { Sync.subs.add(setV); return () => { Sync.subs.delete(setV); }; }, []);
+  return v;
+};
+try {
+  window.RMSync = Sync;
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && Sync.st.dirty && Sync.st.on) Sync.now(); });
+  window.addEventListener('online', () => { if (Sync.st.dirty && Sync.st.on) Sync.now(); });
+} catch (e) {}
 
 // ─── utils ──────────────────────────────────────────────────
 const uid = () => Math.random().toString(36).slice(2, 9);
@@ -226,7 +306,7 @@ const RUN_LV = [null,
   { b:'Test : 5 km à allure soutenue et régulière, note le temps', m:'30-38' }];
 const runBlock = (lv, sortie) => lv >= 12 ? (sortie === 2 ? RUN_LV[12] : RUN_LV[11]) : RUN_LV[Math.max(1, lv)];
 const RUN_DEFAULT = { level:1, c1:null, c2:null, pend:false, skipUsed:false, bike:0 };
-const APP_VERSION = '2026-11-07.1';
+const APP_VERSION = '2026-11-15.1';
 const planDef = { n:3, r:'8-12', rir:'1', rest:90, chain:false };
 const REST_CHOICES = [0, 30, 45, 60, 90, 120, 150, 180, 210, 240, 300];
 const toFormPlan = t => {
@@ -561,6 +641,7 @@ function RepMemo() {
   useEffect(() => { if (ready) DB.set('rm:goal', goal); }, [goal, ready]);
   useEffect(() => { if (ready) DB.set('rm:run', run); }, [run, ready]);
   useEffect(() => { if (ready) DB.set('rm:opts', opts); }, [opts, ready]);
+  useEffect(() => { if (ready) Sync.boot(); }, [ready]);
 
   const lastPerf = exId => {
     const hs = [...wos].filter(w => w.exercises.some(e => e.exerciseId === exId)).sort((a, b) => new Date(b.date) - new Date(a.date));
@@ -632,6 +713,9 @@ function WorkoutTab({ exs, wos, setWos, tpls, setTpls, aWo, setAWo, lastPerf, be
   const [lastExp, setLastExp] = useState(null);
   const [dataMsg, setDataMsg] = useState(null);
   const [pendingImp, setPendingImp] = useState(null);
+  const sy = useSync();
+  const [showTok, setShowTok] = useState(false);
+  const [restoreTok, setRestoreTok] = useState('');
   useEffect(() => { DB.get('rm:lastExport', null).then(setLastExp); }, []);
   const [persisted, setPersisted] = useState(null);
   useEffect(() => {
@@ -964,15 +1048,32 @@ function WorkoutTab({ exs, wos, setWos, tpls, setTpls, aWo, setAWo, lastPerf, be
       if (!err || err.name !== 'AbortError') setDataMsg('Export impossible : ' + (err && err.message ? err.message : 'erreur inconnue'));
     }
   };
+  const parseBackup = (o, token) => {
+    if (!o || o.app !== 'repmemo' || !o.data) throw new Error('ce fichier n\'est pas une sauvegarde RepMemo');
+    const cnt = k => { try { return JSON.parse(o.data[k]).length; } catch { return 0; } };
+    setPendingImp({ data: o.data, at: o.exportedAt, token, wo: cnt('rm:wo'), ex: cnt('rm:ex'), wt: cnt('rm:wt') });
+    setDataMsg(null);
+  };
+  const doRestore = async () => {
+    const t = restoreTok.trim();
+    if (t.length < 32) { setDataMsg('Jeton incomplet : colle les 48 caractères du jeton.'); return; }
+    setDataMsg('Lecture de la copie sur le serveur…');
+    try {
+      const r = await Sync.pull(t);
+      if (!r || !r.payload) { setDataMsg('Aucune copie trouvée pour ce jeton.'); return; }
+      parseBackup(r.payload, t);
+    } catch (err) { setDataMsg('Restauration impossible : ' + (err && err.message ? err.message : 'erreur inconnue')); }
+  };
+  const copyTok = async () => {
+    const t = Sync.token();
+    try { await navigator.clipboard.writeText(t); setDataMsg('Jeton copié. Colle-le dans une note ou un gestionnaire de mots de passe.'); }
+    catch (e) { setShowTok(true); setDataMsg('Copie impossible ici : sélectionne le jeton affiché et copie-le à la main.'); }
+  };
   const doImport = file => {
     const r = new FileReader();
     r.onload = ev => {
       try {
-        const o = JSON.parse(ev.target.result);
-        if (!o || o.app !== 'repmemo' || !o.data) throw new Error('ce fichier n\'est pas une sauvegarde RepMemo');
-        const cnt = k => { try { return JSON.parse(o.data[k]).length; } catch { return 0; } };
-        setPendingImp({ data: o.data, at: o.exportedAt, wo: cnt('rm:wo'), ex: cnt('rm:ex'), wt: cnt('rm:wt') });
-        setDataMsg(null);
+        parseBackup(JSON.parse(ev.target.result));
       } catch (err) { setDataMsg('Fichier non reconnu : ' + err.message); }
     };
     r.readAsText(file);
@@ -983,8 +1084,11 @@ function WorkoutTab({ exs, wos, setWos, tpls, setTpls, aWo, setAWo, lastPerf, be
     for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k && k.indexOf('rm:') === 0) keys.push(k); }
     keys.forEach(k => localStorage.removeItem(k));
     Object.entries(pendingImp.data).forEach(([k, v]) => { if (k.indexOf('rm:') === 0) localStorage.setItem(k, v); });
+    if (pendingImp.token) LS.set('rmsync:token', pendingImp.token);
+    LS.set('rmsync:dirty', '1');
     location.reload();
   };
+  const ago = iso => { if (!iso) return ''; const m = Math.max(0, Math.round((Date.now() - new Date(iso)) / 60000)); return m < 1 ? 'à l\'instant' : m < 60 ? 'il y a ' + m + ' min' : m < 1440 ? 'il y a ' + Math.round(m / 60) + ' h' : 'il y a ' + Math.round(m / 1440) + ' j'; };
   const daysSinceExp = lastExp ? Math.floor((Date.now() - new Date(lastExp)) / 86400000) : null;
 
   const wSets = aWo ? aWo.exercises.flatMap(e => e.sets.filter(x => !x.warm)) : [];
@@ -998,6 +1102,30 @@ function WorkoutTab({ exs, wos, setWos, tpls, setTpls, aWo, setAWo, lastPerf, be
         <div style=${{ fontWeight:700, fontSize:15, marginBottom:4 }}>Exporter mes données</div>
         <div style=${{ fontSize:13, color:C.muted, marginBottom:12 }}>Séances, exercices, modèles, poids, mensurations, photos et réglages dans un seul fichier. Dernière sauvegarde : ${lastExp ? 'il y a ' + daysSinceExp + ' jour' + (daysSinceExp > 1 ? 's' : '') : 'jamais'}.</div>
         <button style=${btnS(C)} onClick=${doExport}>Exporter</button>
+      </div>
+      <div style=${{ ...card(C), marginBottom:12 }}>
+        <div style=${{ display:'flex', justifyContent:'space-between', alignItems:'center', gap:12 }}>
+          <div style=${{ fontWeight:700, fontSize:15 }}>Synchronisation automatique</div>
+          <button onClick=${() => Sync.setOn(!sy.on)} style=${{ flexShrink:0, background:sy.on ? C.green : C.card2, color:sy.on ? '#000' : C.muted, border:'1px solid '+(sy.on ? C.green : C.border), borderRadius:20, padding:'8px 16px', fontWeight:800, fontSize:13, cursor:'pointer' }}>${sy.on ? 'Active' : 'Désactivée'}</button>
+        </div>
+        <div style=${{ fontSize:13, color:C.muted, margin:'6px 0 8px', lineHeight:1.5 }}>Une copie de tes séances, de ton poids et de tes réglages part vers ton serveur après chaque modification. Les photos de mensuration restent sur le téléphone : elles voyagent seulement avec le fichier d'export.</div>
+        <div style=${{ fontSize:13, fontWeight:700, marginBottom:8, color:sy.err ? C.amber : (sy.last ? C.green : C.muted) }}>
+          ${sy.busy ? 'Envoi en cours…' : sy.err ? 'Dernier envoi en échec : ' + sy.err + '. Nouvel essai automatique.' : sy.last ? 'Dernière synchro ' + ago(sy.last) + ' · ' + Math.max(1, Math.round(sy.bytes / 1024)) + ' Ko · ' + sy.n + ' séance' + (sy.n > 1 ? 's' : '') : (sy.on ? 'Première synchro en attente.' : 'Synchronisation coupée.')}
+        </div>
+        <div style=${{ display:'flex', gap:8 }}>
+          <button onClick=${() => Sync.now(true)} disabled=${sy.busy} style=${{ ...btnS(C, C.card2, C.accent), border:'1px solid '+C.accent+'44', flex:1 }}>Synchroniser maintenant</button>
+          <button onClick=${() => setShowTok(v => !v)} style=${{ ...btnS(C, C.card2, C.muted), border:'1px solid '+C.border, flex:1 }}>${showTok ? 'Masquer le jeton' : 'Voir le jeton'}</button>
+        </div>
+        ${showTok ? html`
+          <div style=${{ marginTop:10 }}>
+            <div style=${{ fontFamily:'monospace', fontSize:12, wordBreak:'break-all', background:C.card2, border:'1px solid '+C.border, borderRadius:10, padding:10, userSelect:'all' }}>${Sync.token()}</div>
+            <div style=${{ fontSize:12, color:C.muted, margin:'6px 0' }}>Ce jeton est la clé de ta copie : garde-le dans une note ou un gestionnaire de mots de passe. Sans lui, personne ne peut lire ta copie, toi non plus depuis un autre téléphone.</div>
+            <button onClick=${copyTok} style=${{ ...btnS(C, C.card2, C.accent), border:'1px solid '+C.accent+'44' }}>Copier le jeton</button>
+            <div style=${{ fontWeight:700, fontSize:13, margin:'14px 0 6px' }}>Restaurer depuis le serveur</div>
+            <input style=${inpS(C)} placeholder="Colle ici le jeton" value=${restoreTok} onInput=${e => setRestoreTok(e.target.value)} />
+            <button onClick=${doRestore} style=${{ ...btnS(C, C.card2, C.accent), border:'1px solid '+C.accent+'44', marginTop:8 }}>Chercher la copie</button>
+          </div>
+        ` : null}
       </div>
       <div style=${{ ...card(C), marginBottom:12 }}>
         <div style=${{ display:'flex', justifyContent:'space-between', alignItems:'center', gap:12 }}>
@@ -1033,7 +1161,7 @@ function WorkoutTab({ exs, wos, setWos, tpls, setTpls, aWo, setAWo, lastPerf, be
           <div>${standalone ? 'Application installée sur l\'écran d\'accueil.' : 'Ouverte dans le navigateur, pas installée.'}</div>
           <div style=${{ color:persisted ? C.green : C.amber, fontWeight:700, margin:'4px 0' }}>${persisted ? 'Stockage protégé : le navigateur ne le nettoie pas de lui-même.' : 'Stockage non garanti : le navigateur peut le vider après un long moment sans usage.'}</div>
           ${standalone ? null : html`<div>iPhone : Safari, Partager, puis « Sur l'écran d'accueil ». L'application installée a son propre stockage : exporte ici, puis importe le fichier dans l'application installée.</div>`}
-          <div>Un export régulier reste la seule vraie assurance contre la perte de l'historique.</div>
+          <div>La synchronisation automatique garde une copie côté serveur, hors photos. Un export de temps en temps reste utile pour les photos.</div>
         </div>
       </div>
       <div style=${{ textAlign:'center', color:C.muted, fontSize:11, margin:'4px 0 12px' }}>RepMemo ${APP_VERSION}</div>
